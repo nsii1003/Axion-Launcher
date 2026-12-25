@@ -1,0 +1,863 @@
+name: Build Axion
+on: [push, workflow_dispatch]
+permissions:
+  contents: write
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/setup-java@v4
+        with: { distribution: temurin, java-version: '17' }
+      - uses: gradle/actions/setup-gradle@v4
+        with: { gradle-version: '8.9' }
+      - name: Write the source
+        run: |
+          set -e
+          mkdir -p "src/app"
+          cat > src/app/build.gradle <<'AXION_EOF'
+          plugins { id 'com.android.application' }
+          def run = (System.getenv('GITHUB_RUN_NUMBER') ?: '1') as int
+          android {
+              namespace 'app.axion'
+              compileSdk 35
+              defaultConfig {
+                  applicationId 'app.axion'
+                  minSdk 23
+                  targetSdk 34
+                  versionCode run
+                  versionName "1.${run}"
+                  resValue 'string', 'repo', System.getenv('GITHUB_REPOSITORY') ?: ''
+              }
+              signingConfigs {
+                  axion {
+                      storeFile rootProject.file('axion.p12')
+                      storeType 'PKCS12'
+                      storePassword 'axionpass'
+                      keyAlias 'axion'
+                      keyPassword 'axionpass'
+                  }
+              }
+              buildTypes { release { signingConfig signingConfigs.axion; minifyEnabled false } }
+              lint { checkReleaseBuilds false }
+              compileOptions { sourceCompatibility JavaVersion.VERSION_17; targetCompatibility JavaVersion.VERSION_17 }
+          }
+          AXION_EOF
+          mkdir -p "src/app/src/main"
+          cat > src/app/src/main/AndroidManifest.xml <<'AXION_EOF'
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+              <uses-permission android:name="android.permission.INTERNET" />
+              <queries><intent>
+                  <action android:name="android.intent.action.MAIN" />
+                  <category android:name="android.intent.category.LAUNCHER" />
+              </intent></queries>
+              <application android:label="Axion Launcher" android:theme="@style/Axion">
+                  <activity android:name=".Home" android:exported="true" android:launchMode="singleTask"
+                      android:stateNotNeeded="true" android:windowSoftInputMode="adjustResize">
+                      <intent-filter>
+                          <action android:name="android.intent.action.MAIN" />
+                          <category android:name="android.intent.category.HOME" />
+                          <category android:name="android.intent.category.DEFAULT" />
+                          <category android:name="android.intent.category.LAUNCHER" />
+                      </intent-filter>
+                  </activity>
+                  <activity android:name=".Welcome" android:exported="false" />
+              </application>
+          </manifest>
+          AXION_EOF
+          mkdir -p "src/app/src/main/java/app/axion"
+          cat > src/app/src/main/java/app/axion/Home.java <<'AXION_EOF'
+          package app.axion;
+
+          import android.app.Activity;
+          import android.app.ActivityOptions;
+          import android.app.AlertDialog;
+          import android.content.ComponentName;
+          import android.content.Intent;
+          import android.content.SharedPreferences;
+          import android.content.pm.PackageManager;
+          import android.content.pm.ResolveInfo;
+          import android.graphics.Color;
+          import android.graphics.RectF;
+          import android.graphics.drawable.Drawable;
+          import android.net.Uri;
+          import android.os.Bundle;
+          import android.provider.Settings;
+          import android.text.Editable;
+          import android.text.TextUtils;
+          import android.text.TextWatcher;
+          import android.view.Gravity;
+          import android.view.MotionEvent;
+          import android.view.View;
+          import android.view.ViewGroup;
+          import android.view.animation.OvershootInterpolator;
+          import android.view.inputmethod.InputMethodManager;
+          import android.widget.*;
+          import org.json.JSONArray;
+          import org.json.JSONObject;
+          import java.io.ByteArrayOutputStream;
+          import java.io.InputStream;
+          import java.net.HttpURLConnection;
+          import java.net.URL;
+          import java.util.*;
+
+          public class Home extends Activity {
+              static class App {
+                  String name;
+                  ComponentName cn;
+                  Drawable icon;
+              }
+
+              private final List<App> all = new ArrayList<>(), shown = new ArrayList<>();
+              private LinearLayout dock, drawer;
+              private EditText search;
+              private GridView grid;
+              private BaseAdapter adapter;
+              private Portal portal;
+              private boolean open, launched;
+              private float downX, downY;
+
+              @Override protected void onCreate(Bundle b) {
+                  super.onCreate(b);
+                  build();
+                  if (!Style.prefs(this).getBoolean("welcomed", false)) startActivity(new Intent(this, Welcome.class));
+              }
+
+              private void build() {
+                  SharedPreferences p = Style.prefs(this);
+                  open = false;
+                  FrameLayout root = new FrameLayout(this);
+                  root.setFitsSystemWindows(true);
+
+                  LinearLayout home = new LinearLayout(this);
+                  home.setOrientation(LinearLayout.VERTICAL);
+                  home.setPadding(dp(20), dp(32), dp(20), dp(16));
+                  home.setOnLongClickListener(v -> { settings(); return true; });
+                  if (p.getBoolean("clock", true)) {
+                      TextClock clock = new TextClock(this);
+                      clock.setFormat12Hour("h:mm");
+                      clock.setFormat24Hour("HH:mm");
+                      clock.setTextSize(68);
+                      clock.setTextColor(Color.WHITE);
+                      clock.setShadowLayer(12, 0, 2, 0x99000000);
+                      clock.setGravity(Gravity.CENTER);
+                      TextClock date = new TextClock(this);
+                      date.setFormat12Hour("EEEE, d MMMM");
+                      date.setFormat24Hour("EEEE, d MMMM");
+                      date.setTextColor(Style.accent(this));
+                      date.setShadowLayer(8, 0, 1, 0xCC000000);
+                      date.setGravity(Gravity.CENTER);
+                      home.addView(clock, new LinearLayout.LayoutParams(-1, -2));
+                      home.addView(date, new LinearLayout.LayoutParams(-1, -2));
+                  }
+                  home.addView(new View(this), new LinearLayout.LayoutParams(-1, 0, 1));
+                  TextView hint = text("Swipe up for apps \u00b7 hold the screen for settings", 12);
+                  hint.setGravity(Gravity.CENTER);
+                  home.addView(hint, new LinearLayout.LayoutParams(-1, -2));
+                  dock = new LinearLayout(this);
+                  dock.setBackground(Style.glass(this));
+                  dock.setPadding(dp(8), dp(12), dp(8), dp(12));
+                  dock.setMinimumHeight(dp(80));
+                  home.addView(dock, new LinearLayout.LayoutParams(-1, -2));
+
+                  drawer = new LinearLayout(this);
+                  drawer.setOrientation(LinearLayout.VERTICAL);
+                  drawer.setBackground(Style.glass(this));
+                  drawer.setPadding(dp(12), dp(12), dp(12), 0);
+                  drawer.setClickable(true);
+                  drawer.setVisibility(View.INVISIBLE);
+                  search = new EditText(this);
+                  search.setHint("Search apps");
+                  search.setSingleLine();
+                  search.addTextChangedListener(new TextWatcher() {
+                      public void beforeTextChanged(CharSequence s, int a, int c, int d) {}
+                      public void onTextChanged(CharSequence s, int a, int c, int d) { filter(); }
+                      public void afterTextChanged(Editable e) {}
+                  });
+                  grid = new GridView(this);
+                  grid.setNumColumns(p.getInt("columns", 4));
+                  grid.setVerticalSpacing(dp(12));
+                  adapter = new BaseAdapter() {
+                      public int getCount() { return shown.size(); }
+                      public Object getItem(int i) { return shown.get(i); }
+                      public long getItemId(int i) { return i; }
+                      public View getView(int i, View old, ViewGroup parent) {
+                          App a = shown.get(i);
+                          LinearLayout cell = old != null ? (LinearLayout) old : cell();
+                          ((ImageView) cell.getChildAt(0)).setImageDrawable(a.icon);
+                          if (cell.getChildCount() > 1) ((TextView) cell.getChildAt(1)).setText(a.name);
+                          return cell;
+                      }
+                  };
+                  grid.setAdapter(adapter);
+                  grid.setOnItemClickListener((parent, v, i, id) -> launch(shown.get(i), ((ViewGroup) v).getChildAt(0)));
+                  grid.setOnItemLongClickListener((parent, v, i, id) -> { togglePin(shown.get(i)); return true; });
+                  drawer.addView(search, new LinearLayout.LayoutParams(-1, -2));
+                  drawer.addView(grid, new LinearLayout.LayoutParams(-1, 0, 1));
+
+                  portal = new Portal(this);
+                  root.addView(home, new FrameLayout.LayoutParams(-1, -1));
+                  root.addView(drawer, new FrameLayout.LayoutParams(-1, -1));
+                  root.addView(portal, new FrameLayout.LayoutParams(-1, -1));
+                  setContentView(root);
+              }
+
+              private LinearLayout cell() {
+                  LinearLayout l = new LinearLayout(this);
+                  l.setOrientation(LinearLayout.VERTICAL);
+                  l.setGravity(Gravity.CENTER_HORIZONTAL);
+                  int size = dp(Style.prefs(this).getInt("icon", 52));
+                  l.addView(new ImageView(this), new LinearLayout.LayoutParams(size, size));
+                  if (Style.prefs(this).getBoolean("labels", true)) {
+                      TextView t = text("", 12);
+                      t.setSingleLine();
+                      t.setEllipsize(TextUtils.TruncateAt.END);
+                      t.setGravity(Gravity.CENTER);
+                      l.addView(t, new LinearLayout.LayoutParams(-1, -2));
+                  }
+                  return l;
+              }
+
+              @Override protected void onResume() {
+                  super.onResume();
+                  if (launched) {
+                      launched = false;
+                      show(false);
+                      portal.close();
+                  } else if (Style.prefs(this).getBoolean("changed", true)) {
+                      Style.prefs(this).edit().putBoolean("changed", false).apply();
+                      build();
+                  }
+                  load();
+              }
+
+              @Override protected void onActivityResult(int request, int result, Intent data) { build(); load(); }
+
+              @Override public void onWindowFocusChanged(boolean focus) {
+                  super.onWindowFocusChanged(focus);
+                  // Picks up the colour chosen on the welcome screen.
+                  if (focus && Style.prefs(this).getBoolean("welcomed", false)
+                          && !Style.prefs(this).getBoolean("applied", false)) {
+                      Style.prefs(this).edit().putBoolean("applied", true).apply();
+                      build();
+                      load();
+                  }
+              }
+
+              private void load() {
+                  new Thread(() -> {
+                      PackageManager pm = getPackageManager();
+                      Intent q = new Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER);
+                      List<App> found = new ArrayList<>();
+                      for (ResolveInfo r : pm.queryIntentActivities(q, 0)) {
+                          App a = new App();
+                          a.name = r.loadLabel(pm).toString();
+                          a.cn = new ComponentName(r.activityInfo.packageName, r.activityInfo.name);
+                          a.icon = r.loadIcon(pm);
+                          found.add(a);
+                      }
+                      Collections.sort(found, (x, y) -> x.name.compareToIgnoreCase(y.name));
+                      runOnUiThread(() -> {
+                          all.clear();
+                          all.addAll(found);
+                          filter();
+                          drawDock();
+                      });
+                  }).start();
+              }
+
+              @Override protected void onNewIntent(Intent i) { super.onNewIntent(i); show(false); }
+
+              @Override public void onBackPressed() { show(false); }
+
+              @Override public boolean dispatchTouchEvent(MotionEvent e) {
+                  if (e.getAction() == MotionEvent.ACTION_DOWN) {
+                      downX = e.getX();
+                      downY = e.getY();
+                  } else if (e.getAction() == MotionEvent.ACTION_UP) {
+                      float dx = e.getX() - downX, dy = e.getY() - downY;
+                      if (Math.abs(dy) > dp(72) && Math.abs(dy) > Math.abs(dx)) {
+                          boolean up = dy < 0;
+                          if ((!open && up) || (open && !up && !grid.canScrollVertically(-1))) {
+                              show(up);
+                              e.setAction(MotionEvent.ACTION_CANCEL);
+                          }
+                      }
+                  }
+                  return super.dispatchTouchEvent(e);
+              }
+
+              private void show(boolean value) {
+                  if (open == value) return;
+                  open = value;
+                  LinearLayout panel = drawer;
+                  float off = getResources().getDisplayMetrics().heightPixels * 0.35f;
+                  panel.animate().cancel();
+                  if (value) {
+                      panel.setVisibility(View.VISIBLE);
+                      panel.setTranslationY(off);
+                      panel.setAlpha(0f);
+                      panel.animate().translationY(0).alpha(1).setDuration(320)
+                              .setInterpolator(new OvershootInterpolator(0.8f)).withLayer().withEndAction(null).start();
+                  } else {
+                      ((InputMethodManager) getSystemService(INPUT_METHOD_SERVICE))
+                              .hideSoftInputFromWindow(search.getWindowToken(), 0);
+                      panel.animate().translationY(off).alpha(0).setDuration(180).withLayer().withEndAction(() -> {
+                          panel.setVisibility(View.INVISIBLE);
+                          search.setText("");
+                      }).start();
+                  }
+              }
+
+              private void filter() {
+                  String q = search.getText().toString().toLowerCase(Locale.getDefault());
+                  shown.clear();
+                  for (App a : all) if (a.name.toLowerCase(Locale.getDefault()).contains(q)) shown.add(a);
+                  adapter.notifyDataSetChanged();
+              }
+
+              private Set<String> pins() {
+                  return new HashSet<>(Style.prefs(this).getStringSet("pins", new HashSet<>()));
+              }
+
+              private void togglePin(App a) {
+                  Set<String> p = pins();
+                  String key = a.cn.flattenToString();
+                  if (!p.remove(key)) {
+                      if (p.size() >= 5) { toast("The dock holds 5 apps"); return; }
+                      p.add(key);
+                  }
+                  Style.prefs(this).edit().putStringSet("pins", p).apply();
+                  drawDock();
+                  toast(p.contains(key) ? "Added to dock" : "Removed from dock");
+              }
+
+              private void drawDock() {
+                  dock.removeAllViews();
+                  Set<String> p = pins();
+                  for (App a : all) {
+                      if (!p.contains(a.cn.flattenToString())) continue;
+                      ImageView v = new ImageView(this);
+                      try {
+                          v.setImageDrawable(getPackageManager().getActivityIcon(a.cn));
+                      } catch (PackageManager.NameNotFoundException e) {
+                          continue;
+                      }
+                      v.setContentDescription(a.name);
+                      v.setOnClickListener(x -> launch(a, v));
+                      v.setOnLongClickListener(x -> { togglePin(a); return true; });
+                      dock.addView(v, new LinearLayout.LayoutParams(0, dp(Style.prefs(this).getInt("icon", 52)), 1));
+                  }
+              }
+
+              private void launch(App a, View from) {
+                  Intent i = new Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER)
+                          .setComponent(a.cn)
+                          .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_RESET_TASK_IF_NEEDED);
+                  Bundle none = ActivityOptions.makeCustomAnimation(this, 0, 0).toBundle();
+                  int[] at = new int[2], origin = new int[2];
+                  from.getLocationInWindow(at);
+                  ((View) portal.getParent()).getLocationInWindow(origin);
+                  float left = at[0] - origin[0], top = at[1] - origin[1];
+                  RectF rect = new RectF(left, top, left + from.getWidth(), top + from.getHeight());
+                  try {
+                      portal.open(rect, getPackageManager().getActivityIcon(a.cn), () -> {
+                          try {
+                              launched = true;
+                              startActivity(i, none);
+                          } catch (Exception e) {
+                              launched = false;
+                              portal.setVisibility(View.INVISIBLE);
+                              toast("Can't open " + a.name);
+                          }
+                      });
+                  } catch (PackageManager.NameNotFoundException e) {
+                      toast("Can't open " + a.name);
+                  }
+              }
+
+              // ---------- Settings ----------
+
+              private void settings() {
+                  SharedPreferences p = Style.prefs(this);
+                  LinearLayout box = new LinearLayout(this);
+                  box.setOrientation(LinearLayout.VERTICAL);
+                  box.setPadding(dp(20), dp(12), dp(20), dp(12));
+                  cycle(box, "Animation", "animation", Style.ANIMATIONS);
+                  cycle(box, "Colour", "accent", Style.ACCENT_NAMES);
+                  slider(box, "Animation speed %", "speed", 50, 200, 100);
+                  slider(box, "Glass strength", "opacity", 0, 90, 40);
+                  slider(box, "Corner roundness", "corner", 0, 48, 28);
+                  slider(box, "Drawer columns", "columns", 3, 6, 4);
+                  slider(box, "Icon size", "icon", 36, 72, 52);
+                  check(box, "Show clock", "clock");
+                  check(box, "Show app names", "labels");
+                  action(box, "Replay welcome screen", () -> {
+                      p.edit().putBoolean("applied", false).putBoolean("welcomed", false).apply();
+                      startActivity(new Intent(this, Welcome.class));
+                  });
+                  action(box, "Set as default launcher", () -> start(new Intent(Settings.ACTION_HOME_SETTINGS)));
+                  action(box, "Versions and updates", this::versions);
+                  action(box, "Build a new version on GitHub",
+                          () -> web("https://github.com/" + getString(R.string.repo) + "/actions"));
+                  ScrollView scroll = new ScrollView(this);
+                  scroll.addView(box);
+                  new AlertDialog.Builder(this).setTitle("Axion " + version()).setView(scroll)
+                          .setPositiveButton("Done", null)
+                          .setOnDismissListener(d -> { build(); load(); }).show();
+              }
+
+              private void cycle(LinearLayout box, String title, String key, String[] names) {
+                  Button b = new Button(this);
+                  b.setText(title + ": " + names[Style.prefs(this).getInt(key, 0) % names.length]);
+                  b.setOnClickListener(v -> {
+                      int next = (Style.prefs(this).getInt(key, 0) + 1) % names.length;
+                      Style.prefs(this).edit().putInt(key, next).apply();
+                      b.setText(title + ": " + names[next]);
+                  });
+                  box.addView(b);
+              }
+
+              private void slider(LinearLayout box, String title, String key, int min, int max, int fallback) {
+                  TextView label = text("", 14);
+                  SeekBar bar = new SeekBar(this);
+                  bar.setMax(max - min);
+                  int value = Style.prefs(this).getInt(key, fallback);
+                  bar.setProgress(value - min);
+                  label.setText(title + ": " + value);
+                  bar.setOnSeekBarChangeListener(new SeekBar.OnSeekBarChangeListener() {
+                      public void onProgressChanged(SeekBar s, int progress, boolean user) {
+                          Style.prefs(Home.this).edit().putInt(key, progress + min).apply();
+                          label.setText(title + ": " + (progress + min));
+                      }
+                      public void onStartTrackingTouch(SeekBar s) {}
+                      public void onStopTrackingTouch(SeekBar s) {}
+                  });
+                  box.addView(label);
+                  box.addView(bar);
+              }
+
+              private void check(LinearLayout box, String title, String key) {
+                  CheckBox c = new CheckBox(this);
+                  c.setText(title);
+                  c.setChecked(Style.prefs(this).getBoolean(key, true));
+                  c.setOnCheckedChangeListener((v, on) -> Style.prefs(this).edit().putBoolean(key, on).apply());
+                  box.addView(c);
+              }
+
+              private void action(LinearLayout box, String title, Runnable run) {
+                  Button b = new Button(this);
+                  b.setText(title);
+                  b.setOnClickListener(v -> run.run());
+                  box.addView(b);
+              }
+
+              // ---------- Updates from GitHub releases ----------
+
+              private String version() {
+                  try {
+                      return getPackageManager().getPackageInfo(getPackageName(), 0).versionName;
+                  } catch (PackageManager.NameNotFoundException e) {
+                      return "";
+                  }
+              }
+
+              private void versions() {
+                  toast("Checking GitHub\u2026");
+                  new Thread(() -> {
+                      List<String> names = new ArrayList<>(), links = new ArrayList<>();
+                      try {
+                          URL url = new URL("https://api.github.com/repos/" + getString(R.string.repo) + "/releases");
+                          HttpURLConnection c = (HttpURLConnection) url.openConnection();
+                          c.setConnectTimeout(8000);
+                          c.setReadTimeout(8000);
+                          c.setRequestProperty("User-Agent", "Axion");
+                          ByteArrayOutputStream out = new ByteArrayOutputStream();
+                          try (InputStream in = c.getInputStream()) {
+                              byte[] buffer = new byte[8192];
+                              for (int n; (n = in.read(buffer)) > 0; ) out.write(buffer, 0, n);
+                          }
+                          JSONArray releases = new JSONArray(out.toString("UTF-8"));
+                          for (int i = 0; i < releases.length(); i++) {
+                              JSONObject r = releases.getJSONObject(i);
+                              JSONArray assets = r.getJSONArray("assets");
+                              if (assets.length() == 0) continue;
+                              String tag = r.getString("tag_name");
+                              names.add(tag + (tag.equals("v" + version()) ? "  (installed)" : ""));
+                              links.add(assets.getJSONObject(0).getString("browser_download_url"));
+                          }
+                      } catch (Exception e) {
+                          runOnUiThread(() -> toast("Offline, or the repository isn't public"));
+                          return;
+                      }
+                      runOnUiThread(() -> {
+                          if (isFinishing()) return;
+                          if (names.isEmpty()) { toast("No versions found"); return; }
+                          new AlertDialog.Builder(this).setTitle("Tap a version to download")
+                                  .setItems(names.toArray(new String[0]), (d, i) -> web(links.get(i))).show();
+                      });
+                  }).start();
+              }
+
+              private void web(String address) { start(new Intent(Intent.ACTION_VIEW, Uri.parse(address))); }
+
+              private void start(Intent i) {
+                  try {
+                      startActivity(i);
+                  } catch (Exception e) {
+                      toast("Nothing on this phone can open that");
+                  }
+              }
+
+              private void toast(String s) { Toast.makeText(this, s, Toast.LENGTH_SHORT).show(); }
+
+              private TextView text(String s, int size) {
+                  TextView t = new TextView(this);
+                  t.setText(s);
+                  t.setTextSize(size);
+                  t.setTextColor(Color.WHITE);
+                  t.setShadowLayer(6, 0, 1, 0xCC000000);
+                  t.setPadding(0, dp(6), 0, dp(6));
+                  return t;
+              }
+
+              private int dp(int v) { return Style.dp(this, v); }
+          }
+          AXION_EOF
+          mkdir -p "src/app/src/main/java/app/axion"
+          cat > src/app/src/main/java/app/axion/Portal.java <<'AXION_EOF'
+          package app.axion;
+
+          import android.content.Context;
+          import android.graphics.Canvas;
+          import android.graphics.Paint;
+          import android.graphics.RectF;
+          import android.graphics.drawable.Drawable;
+          import android.os.SystemClock;
+          import android.view.View;
+          import android.view.animation.DecelerateInterpolator;
+          import android.view.animation.Interpolator;
+          import android.view.animation.OvershootInterpolator;
+
+          /** Card that grows from an icon to full screen and shrinks back. */
+          class Portal extends View {
+              private final Paint paint = new Paint(Paint.ANTI_ALIAS_FLAG);
+              private final RectF small = new RectF(), card = new RectF();
+              private Drawable icon;
+              private Runnable done;
+              private boolean opening;
+              private long started, duration;
+              private int style;
+
+              Portal(Context c) {
+                  super(c);
+                  setClickable(true);
+                  setVisibility(INVISIBLE);
+              }
+
+              void open(RectF from, Drawable d, Runnable after) {
+                  small.set(from);
+                  icon = d;
+                  style = Style.prefs(getContext()).getInt("animation", 0);
+                  if (style == 4) { after.run(); return; }
+                  play(true, after);
+              }
+
+              void close() {
+                  if (icon != null && style != 4) play(false, null);
+              }
+
+              private void play(boolean isOpen, Runnable after) {
+                  opening = isOpen;
+                  done = after;
+                  int speed = Style.prefs(getContext()).getInt("speed", 100);
+                  duration = (isOpen ? 350 : 600) * 100L / Math.max(50, speed);
+                  started = SystemClock.uptimeMillis();
+                  paint.setColor(0xFF101522);
+                  setVisibility(VISIBLE);
+                  invalidate();
+              }
+
+              private static double spring(double k, double z, double t) {
+                  double w = Math.sqrt(k);
+                  if (z <= 1.0001) return 1 - Math.exp(-w * t) * (1 + w * t);
+                  double r = Math.sqrt(z * z - 1), a = -w * (z - r), b = -w * (z + r);
+                  return 1 - (b * Math.exp(a * t) - a * Math.exp(b * t)) / (b - a);
+              }
+
+              /** Progress of one channel: 0 = X, 1 = Y, 2 = width, 3 = height, 4 = corner. */
+              private float progress(int channel, float t) {
+                  if (style == 0) {
+                      double[] open = {40, 153.34, 42.63, 73.57, 89.85};
+                      double[] close = {261.94, 260.2, 425.23, 201.19, 220};
+                      double k = opening ? open[channel] : close[channel];
+                      double z = opening && channel == 1 ? 1.0 : 1.3;
+                      double seconds = opening ? 0.35 : 0.66;
+                      double length = seconds * (opening && channel == 2 ? 0.71 : !opening && channel == 4 ? 0.9 : 1);
+                      double local = Math.min(length, t * seconds);
+                      return (float) (spring(k, z, local) / spring(k, z, length));
+                  }
+                  Interpolator i = style == 1 ? new OvershootInterpolator(1.2f) : new DecelerateInterpolator(1.6f);
+                  return i.getInterpolation(t);
+              }
+
+              private static float mix(float a, float b, float p) { return a + (b - a) * p; }
+
+              @Override protected void onDraw(Canvas canvas) {
+                  float t = Math.min(1f, (SystemClock.uptimeMillis() - started) / (float) duration);
+                  float[] p = new float[5];
+                  for (int i = 0; i < 5; i++) p[i] = opening ? progress(i, t) : 1 - progress(i, t);
+
+                  int alpha = 255;
+                  if (style == 3) {
+                      alpha = (int) (255 * Math.max(0, Math.min(1, p[0])));
+                      card.set(0, 0, getWidth(), getHeight());
+                  } else {
+                      float x = mix(small.centerX(), getWidth() / 2f, p[0]);
+                      float y = mix(small.centerY(), getHeight() / 2f, p[1]);
+                      float w = mix(small.width(), getWidth(), p[2]);
+                      float h = mix(small.height(), getHeight(), p[3]);
+                      card.set(x - w / 2, y - h / 2, x + w / 2, y + h / 2);
+                      if (!opening) alpha = (int) (255 * Math.max(0, Math.min(1, p[3] * 4)));
+                  }
+                  float radius = mix(small.width() / 2, Style.dp(getContext(), 28), Math.max(0, p[4]));
+                  paint.setAlpha(alpha);
+                  canvas.drawRoundRect(card, radius, radius, paint);
+
+                  int size = (int) Math.min(Style.dp(getContext(), 64), Math.min(card.width(), card.height()) * 0.7f);
+                  int x = (int) card.centerX(), y = (int) card.centerY();
+                  icon.setBounds(x - size / 2, y - size / 2, x + size / 2, y + size / 2);
+                  icon.setAlpha(alpha);
+                  icon.draw(canvas);
+
+                  if (t < 1) {
+                      postInvalidateOnAnimation();
+                  } else if (done != null) {
+                      Runnable r = done;
+                      done = null;
+                      post(r);
+                  } else if (!opening) {
+                      setVisibility(INVISIBLE);
+                  }
+              }
+          }
+          AXION_EOF
+          mkdir -p "src/app/src/main/java/app/axion"
+          cat > src/app/src/main/java/app/axion/Style.java <<'AXION_EOF'
+          package app.axion;
+
+          import android.content.Context;
+          import android.content.SharedPreferences;
+          import android.graphics.Color;
+          import android.graphics.drawable.GradientDrawable;
+
+          /** Saved settings and the glass look. */
+          class Style {
+              static final String[] ANIMATIONS = {"Klepsidro", "Bounce", "Zoom", "Fade", "None"};
+              static final String[] ACCENT_NAMES = {"Aurora", "Ember", "Violet", "Lime", "Ice"};
+              static final int[] ACCENTS = {0xFF2DD4BF, 0xFFFF7A45, 0xFF9B7BFF, 0xFFA3E635, 0xFF8FD3FF};
+
+              static SharedPreferences prefs(Context c) { return c.getSharedPreferences("axion", Context.MODE_PRIVATE); }
+
+              static int accent(Context c) { return ACCENTS[prefs(c).getInt("accent", 0) % ACCENTS.length]; }
+
+              static int dp(Context c, int v) { return Math.round(v * c.getResources().getDisplayMetrics().density); }
+
+              /** Frosted panel: tinted gradient with a bright rim. Cheap enough for budget phones. */
+              static GradientDrawable glass(Context c) {
+                  SharedPreferences p = prefs(c);
+                  int alpha = 40 + p.getInt("opacity", 40) * 2;
+                  int tint = accent(c);
+                  GradientDrawable g = new GradientDrawable(GradientDrawable.Orientation.TL_BR, new int[]{
+                          Color.argb(alpha, 255, 255, 255),
+                          Color.argb(alpha, Color.red(tint) / 4, Color.green(tint) / 4, Color.blue(tint) / 4),
+                          Color.argb(Math.min(255, alpha + 30), 8, 10, 20)});
+                  g.setCornerRadius(dp(c, p.getInt("corner", 28)));
+                  g.setStroke(dp(c, 1), 0x66FFFFFF);
+                  return g;
+              }
+          }
+          AXION_EOF
+          mkdir -p "src/app/src/main/java/app/axion"
+          cat > src/app/src/main/java/app/axion/Welcome.java <<'AXION_EOF'
+          package app.axion;
+
+          import android.app.Activity;
+          import android.content.Context;
+          import android.graphics.Canvas;
+          import android.graphics.Color;
+          import android.graphics.Paint;
+          import android.graphics.RadialGradient;
+          import android.graphics.Shader;
+          import android.os.Bundle;
+          import android.os.SystemClock;
+          import android.view.Gravity;
+          import android.view.View;
+          import android.view.animation.OvershootInterpolator;
+          import android.widget.FrameLayout;
+          import android.widget.LinearLayout;
+          import android.widget.TextView;
+
+          /** First-run screen: light drifting around an axis, then two quick choices. */
+          public class Welcome extends Activity {
+              private LinearLayout panel;
+              private Sky sky;
+              private int page;
+
+              @Override protected void onCreate(Bundle b) {
+                  super.onCreate(b);
+                  FrameLayout root = new FrameLayout(this);
+                  sky = new Sky(this);
+                  panel = new LinearLayout(this);
+                  panel.setOrientation(LinearLayout.VERTICAL);
+                  panel.setGravity(Gravity.CENTER_HORIZONTAL);
+                  int pad = Style.dp(this, 24);
+                  panel.setPadding(pad, pad, pad, pad);
+                  FrameLayout.LayoutParams lp = new FrameLayout.LayoutParams(-1, -2, Gravity.BOTTOM);
+                  lp.setMargins(pad, pad, pad, pad * 2);
+                  root.addView(sky);
+                  root.addView(panel, lp);
+                  setContentView(root);
+                  show();
+              }
+
+              private void show() {
+                  panel.removeAllViews();
+                  panel.setBackground(Style.glass(this));
+                  if (page == 0) {
+                      title("Axion", "Everything turns around you.");
+                      button("Begin", v -> next());
+                  } else if (page == 1) {
+                      title("Pick your light", "You can change it later.");
+                      for (int i = 0; i < Style.ACCENTS.length; i++) {
+                          int index = i;
+                          button(Style.ACCENT_NAMES[i], v -> { save("accent", index); next(); })
+                                  .setTextColor(Style.ACCENTS[i]);
+                      }
+                  } else {
+                      title("Pick your motion", "How apps open.");
+                      for (int i = 0; i < Style.ANIMATIONS.length; i++) {
+                          int index = i;
+                          button(Style.ANIMATIONS[i], v -> {
+                              save("animation", index);
+                              Style.prefs(this).edit().putBoolean("welcomed", true).apply();
+                              finish();
+                          });
+                      }
+                  }
+                  panel.setAlpha(0);
+                  panel.setTranslationY(Style.dp(this, 80));
+                  panel.animate().alpha(1).translationY(0).setStartDelay(page == 0 ? 900 : 0).setDuration(500)
+                          .setInterpolator(new OvershootInterpolator(1f)).start();
+              }
+
+              private void next() { page++; sky.invalidate(); show(); }
+
+              private void save(String key, int value) { Style.prefs(this).edit().putInt(key, value).apply(); }
+
+              private void title(String big, String small) {
+                  TextView a = label(big, 38), b = label(small, 15);
+                  b.setAlpha(0.75f);
+                  panel.addView(a);
+                  panel.addView(b);
+              }
+
+              private TextView label(String s, int size) {
+                  TextView t = new TextView(this);
+                  t.setText(s);
+                  t.setTextSize(size);
+                  t.setTextColor(Color.WHITE);
+                  t.setGravity(Gravity.CENTER);
+                  return t;
+              }
+
+              private TextView button(String s, View.OnClickListener l) {
+                  TextView t = label(s, 18);
+                  t.setBackground(Style.glass(this));
+                  t.setPadding(0, Style.dp(this, 12), 0, Style.dp(this, 12));
+                  t.setOnClickListener(l);
+                  LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(-1, -2);
+                  lp.topMargin = Style.dp(this, 10);
+                  panel.addView(t, lp);
+                  return t;
+              }
+
+              static class Sky extends View {
+                  private final Paint paint = new Paint(Paint.ANTI_ALIAS_FLAG);
+                  private final Paint ring = new Paint(Paint.ANTI_ALIAS_FLAG);
+                  private final long start = SystemClock.uptimeMillis();
+                  private Shader blob;
+                  private int color;
+
+                  Sky(Context c) {
+                      super(c);
+                      ring.setStyle(Paint.Style.STROKE);
+                      ring.setStrokeWidth(Style.dp(c, 2));
+                  }
+
+                  @Override protected void onDraw(Canvas canvas) {
+                      canvas.drawColor(0xFF070914);
+                      float w = getWidth(), h = getHeight(), t = (SystemClock.uptimeMillis() - start) / 1000f;
+                      if (blob == null || color != Style.accent(getContext())) {
+                          color = Style.accent(getContext());
+                          blob = new RadialGradient(0, 0, w * 0.7f, (color & 0x00FFFFFF) | 0x99000000,
+                                  color & 0x00FFFFFF, Shader.TileMode.CLAMP);
+                      }
+                      paint.setShader(blob);
+                      for (int i = 0; i < 3; i++) {
+                          double angle = t * 0.4 + i * 2.1;
+                          canvas.save();
+                          canvas.translate(w / 2 + (float) Math.cos(angle) * w * 0.35f,
+                                  h * 0.3f + (float) Math.sin(angle * 1.3) * h * 0.15f);
+                          canvas.drawCircle(0, 0, w * 0.7f, paint);
+                          canvas.restore();
+                      }
+                      float grow = Math.min(1, t / 1.2f);
+                      for (int i = 0; i < 3; i++) {
+                          canvas.save();
+                          canvas.rotate(t * (20 + i * 12) + i * 60, w / 2, h * 0.28f);
+                          ring.setColor(Color.argb(200 - i * 50, 255, 255, 255));
+                          float rx = w * (0.16f + i * 0.08f) * grow;
+                          canvas.drawOval(w / 2 - rx, h * 0.28f - rx * 0.4f, w / 2 + rx, h * 0.28f + rx * 0.4f, ring);
+                          canvas.restore();
+                      }
+                      postInvalidateDelayed(32);
+                  }
+              }
+          }
+          AXION_EOF
+          mkdir -p "src/app/src/main/res/values"
+          cat > src/app/src/main/res/values/styles.xml <<'AXION_EOF'
+          <resources>
+              <style name="Axion" parent="android:Theme.Material.NoActionBar">
+                  <item name="android:windowShowWallpaper">true</item>
+                  <item name="android:windowBackground">@android:color/transparent</item>
+                  <item name="android:statusBarColor">@android:color/transparent</item>
+                  <item name="android:navigationBarColor">@android:color/black</item>
+              </style>
+          </resources>
+          AXION_EOF
+          mkdir -p "src"
+          cat > src/build.gradle <<'AXION_EOF'
+          plugins { id 'com.android.application' version '8.7.3' apply false }
+          AXION_EOF
+          mkdir -p "src"
+          cat > src/settings.gradle <<'AXION_EOF'
+          pluginManagement { repositories { google(); mavenCentral(); gradlePluginPortal() } }
+          dependencyResolutionManagement { repositories { google(); mavenCentral() } }
+          rootProject.name = "Axion"
+          include ':app'
+          AXION_EOF
+      - name: Restore the signing key
+        env:
+          KEY: ${{ secrets.AXION_KEY }}
+        run: |
+          if [ -z "$KEY" ]; then echo "::error::Add the AXION_KEY secret first"; exit 1; fi
+          echo "$KEY" | base64 -d > src/axion.p12
+      - run: gradle -p src assembleRelease
+      - name: Publish the APK
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          cp src/app/build/outputs/apk/release/app-release.apk Axion.apk
+          gh release create "v1.${{ github.run_number }}" Axion.apk --title "Axion Launcher 1.${{ github.run_number }}" --notes "Glass launcher with custom animations, a welcome screen and in-app version list. Android 6.0 and newer."
